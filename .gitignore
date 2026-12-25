@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+server/dist/
+
+# Local SQLite database (contains local templates/runtime data)
+data/
+*.db
+*.db-shm
+*.db-wal
+
+# Generated evaluation reports
+reports/
+
+# Environment & secrets
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
