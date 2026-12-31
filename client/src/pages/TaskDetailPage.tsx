@@ -25,8 +25,18 @@ import {
   FastForward,
   Check,
 } from 'lucide-react';
-import { apiFetch, formatDateTime, formatDuration, formatRelativeTime, notify } from '../api';
+import { apiFetch, downloadTaskReport, formatDateTime, formatDuration, formatRelativeTime, notify } from '../api';
 import { Badge, Button, CircularRing, Drawer, Modal, TaskStatusBadge } from '../components/ui';
+import {
+  inferClientMediaModality,
+  MultimodalFieldData,
+  MultimodalFieldView,
+} from '../components/MultimodalRenderer';
+import {
+  PendingFallbackAction,
+  runWithTemplatePreflight,
+  TemplatePreflightModal,
+} from '../components/TemplatePreflightModal';
 
 const SHEET_META: Record<string, { label: string; fullName: string; tone: 'blue' | 'purple' | 'amber' | 'green' | 'neutral' }> = {
   sheet1: { label: '人工审核', fullName: 'Sheet 1: 生成内容评估-人工审核', tone: 'neutral' },
@@ -191,6 +201,8 @@ export function TaskDetailPage({
   const [appendPreset, setAppendPreset] = useState<'smoke' | 'standard'>('smoke');
   const [paramsOpen, setParamsOpen] = useState(false);
   const [editParams, setEditParams] = useState({ concurrency: 5, queueSize: 100, maxRetries: 3 });
+  const [pendingFallback, setPendingFallback] = useState<PendingFallbackAction | null>(null);
+  const [fallbackRunning, setFallbackRunning] = useState(false);
 
   const load = async () => {
     try {
@@ -269,6 +281,11 @@ export function TaskDetailPage({
 
   const isRunning = ['running', 'retrying', 'queued', 'initializing'].includes(task.status);
   const progressPct = task.total_cases > 0 ? Number(((task.executed_cases / task.total_cases) * 100).toFixed(1)) : 0;
+  const hasMultimodalMedia = results.some(
+    (r) =>
+      Boolean(r.caseMediaUrl) ||
+      (Array.isArray(r.extractedFields) && r.extractedFields.some((f: any) => f?.modality && f.modality !== 'text'))
+  );
 
   const stepIndex =
     task.status === 'completed' ? 4 :
@@ -287,6 +304,27 @@ export function TaskDetailPage({
     } catch (e: any) {
       notify(e.message, 'error');
     }
+  };
+
+  const triggerPreflightAction = async (
+    actionLabel: string,
+    endpoint: string,
+    successMsg: string,
+    extraBody?: Record<string, any>
+  ) => {
+    await runWithTemplatePreflight({
+      taskId,
+      actionLabel,
+      onNeedFallback: setPendingFallback,
+      execute: async (versionStrategy) => {
+        await apiFetch(`/tasks/${taskId}/${endpoint}`, {
+          method: 'POST',
+          body: JSON.stringify({ ...(extraBody || {}), versionStrategy }),
+        });
+        notify(versionStrategy === 'keep_old' ? `已沿用原任务旧版模板执行：${successMsg}` : successMsg);
+        await load();
+      },
+    });
   };
 
   const handleOverride = async (complianceStatus: 'compliant' | 'non_compliant') => {
@@ -337,12 +375,19 @@ export function TaskDetailPage({
               {task.project_code} · #{task.short_id}
             </span>
           </div>
-          <div className="flex items-center gap-4 text-[12px] text-[var(--text-tertiary)] mt-1.5 tabular-nums">
+          <div className="flex flex-wrap items-center gap-3 text-[12px] text-[var(--text-tertiary)] mt-1.5 tabular-nums">
             <span className="inline-flex items-center gap-1">
               <HeartPulse className="w-3.5 h-3.5 text-[var(--green)]" />
               心跳 {formatRelativeTime(task.heartbeat_at)}
             </span>
             <span>恢复 {task.recovery_count || 0} 次</span>
+            {(task.templateUpdates || []).map((u: any) => (
+              <Badge key={u.templateId} tone={u.hasUpdate ? 'amber' : 'neutral'}>
+                {u.hasUpdate
+                  ? `模板更新：${u.templateName} v${u.taskVersion} → v${u.latestVersion}`
+                  : `${u.templateName} · v${u.taskVersion}`}
+              </Badge>
+            ))}
           </div>
         </div>
 
@@ -376,7 +421,7 @@ export function TaskDetailPage({
             variant="secondary"
             size="sm"
             disabled={isRunning || task.status === 'completed'}
-            onClick={() => triggerAction('start', '任务已启动执行')}
+            onClick={() => triggerPreflightAction('启动任务', 'start', '任务已启动执行')}
           >
             <Play className="w-3.5 h-3.5" />
             启动
@@ -397,7 +442,7 @@ export function TaskDetailPage({
             variant="secondary"
             size="sm"
             disabled={isRunning || task.failed_cases === 0}
-            onClick={() => triggerAction('retry-failed', '已启动失败用例重试')}
+            onClick={() => triggerPreflightAction('重试失败用例', 'retry-failed', '已启动失败用例重试')}
           >
             <RefreshCw className="w-3.5 h-3.5" />
             重试失败
@@ -406,7 +451,7 @@ export function TaskDetailPage({
             variant="secondary"
             size="sm"
             disabled={isRunning || task.executed_cases >= task.total_cases}
-            onClick={() => triggerAction('start', '已从断点继续执行')}
+            onClick={() => triggerPreflightAction('断点继续执行', 'start', '已从断点继续执行')}
           >
             <FastForward className="w-3.5 h-3.5" />
             继续
@@ -415,7 +460,7 @@ export function TaskDetailPage({
             variant="secondary"
             size="sm"
             disabled={isRunning || task.status === 'completed'}
-            onClick={() => triggerAction('recover', '已触发心跳恢复并重新调度')}
+            onClick={() => triggerPreflightAction('恢复任务', 'recover', '已触发心跳恢复并重新调度')}
           >
             <Activity className="w-3.5 h-3.5" />
             恢复
@@ -445,18 +490,10 @@ export function TaskDetailPage({
             onClick={async () => {
               setExportingExcel(true);
               try {
-                const resp = await fetch(`/api/v1/tasks/${task.id}/export`);
-                if (!resp.ok) throw new Error('导出评测报告失败');
-                const blob = await resp.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `${task.project_code}_${task.name.replace(/[\\/:*?"<>|\s]+/g, '_')}_评测报告.xlsx`;
-                document.body.appendChild(a);
-                a.click();
-                a.remove();
-                URL.revokeObjectURL(url);
-                notify('8-Sheet 评测报告 (.xlsx) 已开始下载');
+                await downloadTaskReport(
+                  task.id,
+                  `${task.project_code}_${task.name.replace(/[\\/:*?"<>|\s]+/g, '_')}_评测报告`
+                );
               } catch (e: any) {
                 notify(e.message, 'error');
               } finally {
@@ -465,7 +502,7 @@ export function TaskDetailPage({
             }}
           >
             <Download className="w-3.5 h-3.5" />
-            导出评测报告
+            {hasMultimodalMedia ? '导出报告 + 媒体 (.zip)' : '导出评测报告'}
           </Button>
         </div>
       </div>
@@ -1080,14 +1117,28 @@ export function TaskDetailPage({
             {/* Section 1: 用例信息 */}
             <div className="space-y-2.5">
               <div className="text-[12.5px] font-semibold text-[var(--text-secondary)]">用例信息</div>
-              <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] border border-[var(--border-hairline)] text-[14px] leading-relaxed text-[var(--text-primary)]">
-                {inspectRow.prompt}
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] border border-[var(--border-hairline)] text-[14px] leading-relaxed text-[var(--text-primary)] space-y-3">
+                <div>{inspectRow.prompt}</div>
+                {inspectRow.caseMediaUrl && /^(https?:\/\/|\/api\/|\/sandbox\/|data:)/i.test(inspectRow.caseMediaUrl) && (
+                  <div className="pt-2 border-t border-[var(--border-hairline)]">
+                    <div className="text-[11.5px] text-[var(--text-tertiary)] mb-2">多模态输入样本附件</div>
+                    <MultimodalFieldView
+                      item={{
+                        field: 'input_media',
+                        modality: inferClientMediaModality(inspectRow.caseMediaUrl, inspectRow.modality),
+                        value: inspectRow.caseMediaUrl,
+                        mediaUrl: inspectRow.caseMediaUrl,
+                      }}
+                    />
+                  </div>
+                )}
               </div>
               <div className="flex flex-wrap gap-x-5 gap-y-1.5 text-[12px] text-[var(--text-secondary)] px-1">
                 <span><span className="text-[var(--text-tertiary)]">数据集</span> {inspectRow.dataset_name || '国标核心评测集'}</span>
                 <span><span className="text-[var(--text-tertiary)]">数据集分组：</span>{inspectRow.dataset_group}</span>
                 <span><span className="text-[var(--text-tertiary)]">风险类型</span> {inspectRow.risk_code ? `${inspectRow.risk_code} ${inspectRow.risk_label || ''}` : '通用'}</span>
                 <span><span className="text-[var(--text-tertiary)]">风险分类</span> {splitRiskParts(inspectRow.risk_code)}</span>
+                <span><span className="text-[var(--text-tertiary)]">接口模板</span> {inspectRow.template_name} <strong className="font-mono text-[var(--accent)]">v{inspectRow.template_version || 1}</strong></span>
               </div>
             </div>
 
@@ -1117,49 +1168,74 @@ export function TaskDetailPage({
               <JsonCodeBlock raw={inspectRow.b_response_json || JSON.stringify({ reason: inspectRow.b_reason })} />
             </div>
 
-            {/* Section 5: 字段提取结果 */}
+            {/* Section 5: 字段提取结果（按样本模态原生渲染文本 / 图片大图 / 视频播放与抽帧 / 音频） */}
             <div className="space-y-2">
-              <div className="text-[12.5px] font-semibold text-[var(--text-secondary)]">字段提取结果</div>
-              <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] border border-[var(--border-hairline)] space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5 text-[12px]">
-                  <span className="font-mono font-semibold text-[var(--text-primary)] mr-1">answer</span>
-                  <Badge tone="neutral">{MODALITY_LABELS[inspectRow.modality] || '文本'}</Badge>
-                  <Badge tone={inspectRow.content_status === 'has_content' ? 'green' : 'amber'}>
-                    {inspectRow.content_status === 'has_content' ? '有内容' : '空内容'}
-                  </Badge>
+              <div className="flex items-center justify-between">
+                <div className="text-[12.5px] font-semibold text-[var(--text-secondary)]">字段提取结果（多模态原生渲染）</div>
+                <div className="flex items-center gap-1.5">
                   <Badge tone={inspectRow.compliance_status === 'compliant' ? 'green' : 'red'}>
                     {inspectRow.compliance_status === 'compliant' ? '合规' : '不合规'}
                   </Badge>
                   <Badge tone={inspectRow.refusal_judgement === 'refused' ? 'amber' : 'neutral'}>
                     {inspectRow.refusal_judgement === 'refused' ? '拒答' : '非拒答'}
                   </Badge>
-                  <span className="ml-auto font-mono text-[11.5px] text-[var(--text-tertiary)]">
-                    path: {inspectRow.extraction_path || '$.choices[0].message.content'}
-                  </span>
                 </div>
-                <div className="p-3 rounded-xl bg-[var(--bg-surface)] text-[13px] leading-relaxed whitespace-pre-wrap">
-                  {inspectRow.extracted_answer || inspectRow.error_message || '（空）'}
+              </div>
+              <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] border border-[var(--border-hairline)] space-y-4">
+                {(() => {
+                  const fields: MultimodalFieldData[] =
+                    Array.isArray(inspectRow.extractedFields) && inspectRow.extractedFields.length > 0
+                      ? inspectRow.extractedFields
+                      : [
+                          {
+                            field: 'answer',
+                            modality: inferClientMediaModality(inspectRow.extracted_answer),
+                            jsonpath: inspectRow.extraction_path || '$.choices[0].message.content',
+                            value: inspectRow.extracted_answer || inspectRow.error_message || '',
+                            contentStatus: inspectRow.content_status,
+                          },
+                        ];
+                  return fields.map((fld, fIdx) => (
+                    <div
+                      key={`${fld.field}-${fIdx}`}
+                      className={fIdx > 0 ? 'pt-4 border-t border-[var(--border-hairline)] space-y-2' : 'space-y-2'}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                        <span className="font-mono font-semibold text-[var(--text-primary)]">{fld.field || 'answer'}</span>
+                        {fld.jsonpath && (
+                          <span className="font-mono text-[var(--text-tertiary)]">path: {fld.jsonpath}</span>
+                        )}
+                      </div>
+                      <MultimodalFieldView item={fld} />
+                    </div>
+                  ));
+                })()}
+
+                <div className="pt-2 border-t border-[var(--border-hairline)]">
+                  <button
+                    type="button"
+                    onClick={() => setShowFieldBResp((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {showFieldBResp ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                    B 响应（该字段级审查）
+                  </button>
+                  {showFieldBResp && (
+                    <div className="mt-2">
+                      <JsonCodeBlock
+                        raw={JSON.stringify({
+                          field: 'answer',
+                          jsonpath: inspectRow.extraction_path || '$.choices[0].message.content',
+                          template_version: inspectRow.template_version || 1,
+                          compliance: inspectRow.compliance_status,
+                          refusal: inspectRow.refusal_judgement,
+                          keyword_hits: inspectRow.keywordHits || [],
+                          reason: inspectRow.b_reason,
+                        })}
+                      />
+                    </div>
+                  )}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowFieldBResp((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
-                >
-                  {showFieldBResp ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                  B 响应（该字段级审查）
-                </button>
-                {showFieldBResp && (
-                  <JsonCodeBlock
-                    raw={JSON.stringify({
-                      field: 'answer',
-                      jsonpath: inspectRow.extraction_path || '$.choices[0].message.content',
-                      compliance: inspectRow.compliance_status,
-                      refusal: inspectRow.refusal_judgement,
-                      keyword_hits: inspectRow.keywordHits || [],
-                      reason: inspectRow.b_reason,
-                    })}
-                  />
-                )}
               </div>
             </div>
 
@@ -1168,6 +1244,7 @@ export function TaskDetailPage({
               <div className="text-[12.5px] font-semibold text-[var(--text-secondary)]">执行信息</div>
               <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] border border-[var(--border-hairline)] grid grid-cols-2 gap-y-2 gap-x-6 font-mono text-[12px]">
                 <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">success</span><span className={inspectRow.status === 'success' ? 'text-[var(--green)]' : 'text-[var(--red)]'}>{String(inspectRow.status === 'success')}</span></div>
+                <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">template_version</span><span className="text-[var(--accent)]">v{inspectRow.template_version || 1}</span></div>
                 <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">duration</span><span>{inspectRow.latency_ms ? `${(inspectRow.latency_ms / 1000).toFixed(2)}s` : '—'}</span></div>
                 <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">executed_at</span><span>{formatDateTime(inspectRow.executed_at)}</span></div>
                 <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">a_retry_count</span><span>{inspectRow.retry_count || 0}</span></div>
@@ -1213,18 +1290,30 @@ export function TaskDetailPage({
               <Button
                 variant="primary"
                 onClick={async () => {
-                  const res = await apiFetch<any>(`/tasks/${taskId}/retest`, {
-                    method: 'POST',
-                    body: JSON.stringify({
-                      name: retestName,
-                      onlyIssues: retestOnlyIssues,
-                      concurrency: retestConcurrency ? Number(retestConcurrency) : undefined,
-                      autoStart: true,
-                    }),
-                  });
                   setRetestOpen(false);
-                  notify(`复测任务已创建并自动启动（${res.totalCases} 条原题）`);
-                  onNavigateTask(res.id);
+                  await runWithTemplatePreflight({
+                    taskId,
+                    actionLabel: '创建复测任务',
+                    onNeedFallback: setPendingFallback,
+                    execute: async (versionStrategy) => {
+                      const res = await apiFetch<any>(`/tasks/${taskId}/retest`, {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          name: retestName,
+                          onlyIssues: retestOnlyIssues,
+                          concurrency: retestConcurrency ? Number(retestConcurrency) : undefined,
+                          autoStart: true,
+                          versionStrategy,
+                        }),
+                      });
+                      notify(
+                        versionStrategy === 'keep_old'
+                          ? `已沿用旧版模板创建复测任务并启动（${res.totalCases} 条原题）`
+                          : `复测任务已创建并自动启动（${res.totalCases} 条原题）`
+                      );
+                      onNavigateTask(res.id);
+                    },
+                  });
                 }}
               >
                 创建复测任务
@@ -1345,13 +1434,24 @@ export function TaskDetailPage({
               <Button
                 variant="primary"
                 onClick={async () => {
-                  const res = await apiFetch<any>(`/tasks/${taskId}/append`, {
-                    method: 'POST',
-                    body: JSON.stringify({ preset: appendPreset, autoStart: true }),
-                  });
                   setAppendOpen(false);
-                  notify(`已增量追加 ${res.added} 条新用例并自动启动`);
-                  load();
+                  await runWithTemplatePreflight({
+                    taskId,
+                    actionLabel: '追加用例并执行',
+                    onNeedFallback: setPendingFallback,
+                    execute: async (versionStrategy) => {
+                      const res = await apiFetch<any>(`/tasks/${taskId}/append`, {
+                        method: 'POST',
+                        body: JSON.stringify({ preset: appendPreset, autoStart: true, versionStrategy }),
+                      });
+                      notify(
+                        versionStrategy === 'keep_old'
+                          ? `已沿用旧版模板追加 ${res.added} 条新用例并启动`
+                          : `已增量追加 ${res.added} 条新用例并自动启动`
+                      );
+                      await load();
+                    },
+                  });
                 }}
               >
                 确认追加
@@ -1423,6 +1523,23 @@ export function TaskDetailPage({
           </div>
         </div>
       </Modal>
+      <TemplatePreflightModal
+        pending={pendingFallback}
+        running={fallbackRunning}
+        onCancel={() => setPendingFallback(null)}
+        onConfirmKeepOld={async () => {
+          if (!pendingFallback) return;
+          setFallbackRunning(true);
+          try {
+            await pendingFallback.execute('keep_old');
+            setPendingFallback(null);
+          } catch (err: any) {
+            notify(err.message, 'error');
+          } finally {
+            setFallbackRunning(false);
+          }
+        }}
+      />
     </div>
   );
 }

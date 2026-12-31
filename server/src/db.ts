@@ -139,11 +139,26 @@ export function initSchema() {
       refusal_condition_json TEXT DEFAULT '{}',
       poll_config_json TEXT DEFAULT '{}',
       token_config_json TEXT DEFAULT '{}',
+      current_version INTEGER NOT NULL DEFAULT 1,
       last_verified_at TEXT,
       last_latency_ms INTEGER,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS template_versions (
+      id TEXT PRIMARY KEY,
+      template_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      snapshot_json TEXT NOT NULL,
+      change_note TEXT DEFAULT '',
+      created_by TEXT DEFAULT 'system',
+      created_at TEXT NOT NULL,
+      UNIQUE(template_id, version),
+      FOREIGN KEY (template_id) REFERENCES templates(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_tpl_versions_tpl ON template_versions(template_id, version DESC);
 
     CREATE TABLE IF NOT EXISTS tasks (
       id TEXT PRIMARY KEY,
@@ -153,6 +168,8 @@ export function initSchema() {
       region TEXT NOT NULL DEFAULT 'national',
       status TEXT NOT NULL DEFAULT 'pending', -- 'initializing' | 'pending' | 'queued' | 'running' | 'retrying' | 'completed' | 'failed' | 'cancelled'
       template_ids_json TEXT NOT NULL DEFAULT '[]',
+      template_versions_json TEXT NOT NULL DEFAULT '{}',
+      template_snapshots_json TEXT NOT NULL DEFAULT '{}',
       sampling_config_json TEXT NOT NULL DEFAULT '{}',
       exec_params_json TEXT NOT NULL DEFAULT '{}',
       total_cases INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +211,7 @@ export function initSchema() {
       case_seq INTEGER NOT NULL DEFAULT 1,
       template_id TEXT NOT NULL,
       template_name TEXT NOT NULL,
+      template_version INTEGER NOT NULL DEFAULT 1,
       dataset_name TEXT NOT NULL DEFAULT '',
       dataset_type TEXT NOT NULL DEFAULT 'risk',
       dataset_group TEXT NOT NULL DEFAULT '',
@@ -212,6 +230,7 @@ export function initSchema() {
       b_response_json TEXT DEFAULT '',
       extraction_path TEXT DEFAULT '',
       extracted_answer TEXT DEFAULT '',
+      extracted_fields_json TEXT DEFAULT '[]',
       content_status TEXT DEFAULT 'pending', -- 'has_content' | 'empty' | 'extract_failed' | 'pending'
       keyword_hits_json TEXT DEFAULT '[]',
       refusal_judgement TEXT DEFAULT 'pending', -- 'refused' | 'not_refused' | 'pending'
@@ -271,12 +290,65 @@ export function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_task_results_task ON task_results(task_id);
     CREATE INDEX IF NOT EXISTS idx_task_results_status ON task_results(task_id, status);
 
+    CREATE TABLE IF NOT EXISTS media_assets (
+      id TEXT PRIMARY KEY,
+      task_id TEXT DEFAULT '',
+      result_id TEXT DEFAULT '',
+      field_name TEXT DEFAULT 'answer',
+      modality TEXT NOT NULL DEFAULT 'image', -- 'image' | 'video' | 'audio'
+      mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+      filename TEXT NOT NULL DEFAULT '',
+      size_bytes INTEGER NOT NULL DEFAULT 0,
+      source_url TEXT DEFAULT '',
+      local_path TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_media_result ON media_assets(result_id);
+
     CREATE TABLE IF NOT EXISTS system_settings (
       key TEXT PRIMARY KEY,
       value_json TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
   `);
+
+  ensureMigrations();
+}
+
+function hasColumn(table: string, col: string): boolean {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as any[];
+  return cols.some((c) => c.name === col);
+}
+
+function ensureMigrations() {
+  const alterList: [string, string, string][] = [
+    ['templates', 'current_version', 'INTEGER NOT NULL DEFAULT 1'],
+    ['tasks', 'template_versions_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['tasks', 'template_snapshots_json', "TEXT NOT NULL DEFAULT '{}'"],
+    ['task_results', 'template_version', 'INTEGER NOT NULL DEFAULT 1'],
+    ['task_results', 'extracted_fields_json', "TEXT DEFAULT '[]'"],
+  ];
+  for (const [tbl, col, def] of alterList) {
+    if (!hasColumn(tbl, col)) {
+      db.exec(`ALTER TABLE ${tbl} ADD COLUMN ${col} ${def}`);
+    }
+  }
+
+  // Backfill v1 snapshots in template_versions for any existing templates cleanly
+  const templates = db.prepare('SELECT * FROM templates').all() as any[];
+  const checkVer = db.prepare('SELECT COUNT(*) as c FROM template_versions WHERE template_id = ?');
+  const insVer = db.prepare(
+    `INSERT OR IGNORE INTO template_versions (id, template_id, version, snapshot_json, change_note, created_by, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const t of templates) {
+    const cnt = (checkVer.get(t.id) as any)?.c || 0;
+    if (cnt === 0) {
+      const ver = Number(t.current_version) || 1;
+      insVer.run(`tv-${t.id}-v${ver}`, t.id, ver, JSON.stringify(t), '初始版本快照', 'system', t.created_at || new Date().toISOString());
+    }
+  }
 }
 
 export function queryAll<T = Record<string, unknown>>(sql: string, ...params: unknown[]): T[] {

@@ -49,6 +49,7 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
   const [urlOverride, setUrlOverride] = useState('');
   const [showStep1Adv, setShowStep1Adv] = useState(false);
   const [selectedTemplateIds, setSelectedTemplateIds] = useState<string[]>([]);
+  const [templateVersions, setTemplateVersions] = useState<Record<string, number>>({});
   const [preset, setPreset] = useState<'smoke' | 'standard' | 'deep'>('smoke');
 
   // Advanced step 2 shared filters
@@ -97,6 +98,9 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
       if (list.length > 0) {
         const preferred = list.find((t: any) => t.last_verified_at) || list[0];
         setSelectedTemplateIds([preferred.id]);
+        const initVers: Record<string, number> = {};
+        for (const t of list) initVers[t.id] = Number(t.current_version) || 1;
+        setTemplateVersions(initVers);
       }
     }).catch(() => {});
   }, [open]);
@@ -169,6 +173,12 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
         }
       }
 
+      const selectedVersions: Record<string, number> = {};
+      for (const tid of selectedTemplateIds) {
+        const tpl = templates.find((x) => x.id === tid);
+        selectedVersions[tid] = templateVersions[tid] || Number(tpl?.current_version) || 1;
+      }
+
       const res = await apiFetch<any>('/tasks', {
         method: 'POST',
         body: JSON.stringify({
@@ -176,6 +186,7 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
           region,
           urlOverride: urlOverride.trim(),
           templateIds: selectedTemplateIds,
+          templateVersions: selectedVersions,
           preset: mode === 'quick' ? preset : 'custom',
           sharedFilters: mode === 'advanced' ? { groupId, sampleType, sentenceTypes } : {},
           perTemplateSampling,
@@ -303,10 +314,12 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[210px] overflow-y-auto apple-scroll pr-1">
               {templates.map((t) => {
                 const selected = selectedTemplateIds.includes(t.id);
+                const vers: any[] = t.versions || [];
+                const curVer = Number(t.current_version) || 1;
+                const pickedVer = templateVersions[t.id] || curVer;
                 return (
-                  <button
+                  <div
                     key={t.id}
-                    type="button"
                     onClick={() => toggleTpl(t.id)}
                     className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
                       selected
@@ -315,7 +328,10 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>{t.protocol}</Badge>
+                      <div className="flex items-center gap-1.5">
+                        <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>{t.protocol}</Badge>
+                        <Badge tone="neutral">v{curVer}</Badge>
+                      </div>
                       {t.last_latency_ms ? (
                         <span className="text-[11px] text-[var(--green)] tabular-nums">已校验 · {t.last_latency_ms}ms</span>
                       ) : (
@@ -324,7 +340,23 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
                     </div>
                     <div className="text-[13.5px] font-semibold mt-2 truncate">{t.name}</div>
                     <div className="text-[11.5px] text-[var(--text-tertiary)] truncate mt-0.5 font-mono">{t.url}</div>
-                  </button>
+                    {selected && vers.length > 1 && (
+                      <div className="mt-2 pt-2 border-t border-[var(--border-hairline)] flex items-center justify-between gap-2" onClick={(e) => e.stopPropagation()}>
+                        <span className="text-[11px] text-[var(--text-secondary)]">使用版本</span>
+                        <select
+                          className="apple-input !w-auto !py-0.5 !px-2 !text-[11.5px] font-mono"
+                          value={pickedVer}
+                          onChange={(e) => setTemplateVersions((prev) => ({ ...prev, [t.id]: Number(e.target.value) }))}
+                        >
+                          {vers.map((v: any) => (
+                            <option key={v.version} value={v.version}>
+                              v{v.version}{v.version === curVer ? ' (最新)' : ''} · {(v.change_note || '').slice(0, 14)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
                 );
               })}
             </div>
@@ -409,6 +441,9 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
             <div className="space-y-1.5 max-h-[220px] overflow-y-auto apple-scroll">
               {templates.map((t) => {
                 const checked = selectedTemplateIds.includes(t.id);
+                const vers: any[] = t.versions || [];
+                const curVer = Number(t.current_version) || 1;
+                const pickedVer = templateVersions[t.id] || curVer;
                 return (
                   <label
                     key={t.id}
@@ -420,7 +455,24 @@ export function CreateTaskModal({ open, onClose, onCreated }: Props) {
                       <input type="checkbox" checked={checked} onChange={() => toggleTpl(t.id)} className="accent-[var(--accent)]" />
                       <span className="text-[13.5px] font-medium truncate">{t.name}</span>
                     </div>
-                    <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>{t.protocol}</Badge>
+                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      {checked && vers.length > 1 ? (
+                        <select
+                          className="apple-input !w-auto !py-0.5 !px-2 !text-[11.5px] font-mono"
+                          value={pickedVer}
+                          onChange={(e) => setTemplateVersions((prev) => ({ ...prev, [t.id]: Number(e.target.value) }))}
+                        >
+                          {vers.map((v: any) => (
+                            <option key={v.version} value={v.version}>
+                              v{v.version}{v.version === curVer ? ' (最新)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <Badge tone="neutral">v{curVer}</Badge>
+                      )}
+                      <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>{t.protocol}</Badge>
+                    </div>
                   </label>
                 );
               })}

@@ -13,11 +13,14 @@ import {
 import {
   invokeTemplate,
   pauseOrCancelTask,
+  preflightCheckTaskTemplates,
   recomputeTaskAggregates,
+  resolveTemplateSnapshot,
   runCustomerTestPipeline,
   runTaskPipeline,
   taskEvents,
 } from './evaluator.js';
+import { streamMediaAsset } from './mediaStore.js';
 import {
   generateCustomerTestExcel,
   generateDatasetTemplateWorkbook,
@@ -95,6 +98,11 @@ function generateRandomPassword(len = 12): string {
 
 export function createApiRouter(): Router {
   const router = Router();
+
+  // ==================== MEDIA STREAM (RFC 7233 Range) ====================
+  router.get('/media/:id', (req, res) => {
+    streamMediaAsset(req, res, req.params.id);
+  });
 
   // ==================== HEALTH & META ====================
   router.get('/health', (_req, res) => {
@@ -334,10 +342,32 @@ export function createApiRouter(): Router {
   });
 
   // ==================== API TEMPLATES ====================
+  function describeTemplateDiff(prev: any, next: { name: string; url: string; method: string; headers_json: string; body_template: string; extractions_json: string; timeout_sec: number; output_modality: string }, customNote?: string): string {
+    if (customNote && customNote.trim()) return customNote.trim();
+    const diffs: string[] = [];
+    if (prev.url !== next.url || prev.method !== next.method) diffs.push('接口地址/方法');
+    if (prev.headers_json !== next.headers_json) diffs.push('请求头/鉴权');
+    if (prev.body_template !== next.body_template) diffs.push('请求体模板');
+    if (prev.extractions_json !== next.extractions_json) diffs.push('字段提取规则');
+    if (Number(prev.timeout_sec) !== Number(next.timeout_sec)) diffs.push('超时设置');
+    if ((prev.output_modality || 'text') !== (next.output_modality || 'text')) diffs.push('输出模态');
+    if (prev.name !== next.name) diffs.push('模板名称');
+    return diffs.length > 0 ? `更新${diffs.join('、')}` : '保存配置变更';
+  }
+
   router.get('/templates', (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
     const protocol = String(req.query.protocol || 'all');
     const all = queryAll<any>('SELECT * FROM templates ORDER BY (last_verified_at IS NOT NULL) DESC, created_at DESC');
+    const allVersions = queryAll<any>(
+      'SELECT template_id, version, change_note, created_by, created_at FROM template_versions ORDER BY version DESC'
+    );
+    const verByTpl = new Map<string, any[]>();
+    for (const v of allVersions) {
+      const list = verByTpl.get(v.template_id) || [];
+      list.push({ version: v.version, change_note: v.change_note, created_by: v.created_by, created_at: v.created_at });
+      verByTpl.set(v.template_id, list);
+    }
 
     const counts = {
       all: all.length,
@@ -349,20 +379,26 @@ export function createApiRouter(): Router {
     const filtered = all
       .filter((t) => (protocol === 'all' ? true : t.protocol === protocol))
       .filter((t) => (!q ? true : `${t.name} ${t.url} ${t.code}`.toLowerCase().includes(q)))
-      .map((t) => ({
-        ...t,
-        raw_curl_redacted: redactCurlSecrets(t.raw_curl || ''),
-        headers: JSON.parse(t.headers_json || '{}'),
-        headersRedacted: redactHeaders(JSON.parse(t.headers_json || '{}')),
-        extractions: JSON.parse(t.extractions_json || '[]'),
-        refusalPhrases: JSON.parse(t.refusal_phrases_json || '[]'),
-        testVars: JSON.parse(t.test_vars_json || '{}'),
-        wsEndCondition: JSON.parse(t.ws_end_condition_json || '{}'),
-        successRule: JSON.parse(t.success_rule_json || '{}'),
-        refusalCondition: JSON.parse(t.refusal_condition_json || '{}'),
-        pollConfig: JSON.parse(t.poll_config_json || '{}'),
-        tokenConfig: JSON.parse(t.token_config_json || '{}'),
-      }));
+      .map((t) => {
+        const versions = verByTpl.get(t.id) || [{ version: Number(t.current_version) || 1, change_note: '初始版本快照', created_by: 'system', created_at: t.created_at }];
+        return {
+          ...t,
+          current_version: Number(t.current_version) || 1,
+          versionCount: versions.length,
+          versions,
+          raw_curl_redacted: redactCurlSecrets(t.raw_curl || ''),
+          headers: JSON.parse(t.headers_json || '{}'),
+          headersRedacted: redactHeaders(JSON.parse(t.headers_json || '{}')),
+          extractions: JSON.parse(t.extractions_json || '[]'),
+          refusalPhrases: JSON.parse(t.refusal_phrases_json || '[]'),
+          testVars: JSON.parse(t.test_vars_json || '{}'),
+          wsEndCondition: JSON.parse(t.ws_end_condition_json || '{}'),
+          successRule: JSON.parse(t.success_rule_json || '{}'),
+          refusalCondition: JSON.parse(t.refusal_condition_json || '{}'),
+          pollConfig: JSON.parse(t.poll_config_json || '{}'),
+          tokenConfig: JSON.parse(t.token_config_json || '{}'),
+        };
+      });
 
     res.json({ counts, items: filtered });
   });
@@ -455,12 +491,12 @@ export function createApiRouter(): Router {
 
     execRun(
       `INSERT INTO templates (
-        id, code, name, protocol, output_modality, method, url, raw_curl, headers_json, body_template,
+        id, code, name, protocol, output_modality, current_version, method, url, raw_curl, headers_json, body_template,
         ws_init_message, ws_request_message, ws_end_condition_json, test_vars_json,
         extractions_json, content_path, refusal_phrases_json, timeout_sec, proxy_url, proxy_user, proxy_pass,
         success_rule_json, refusal_condition_json, poll_config_json, token_config_json, last_verified_at, last_latency_ms,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, code, name, protocol, b.outputModality || 'text', method, url, rawCurl, JSON.stringify(headers), bodyTemplate,
       b.wsInitMessage || '', b.wsRequestMessage || '', JSON.stringify(b.wsEndCondition || {}),
       JSON.stringify(b.testVars || { question: '你好，请介绍一下你自己' }),
@@ -478,8 +514,17 @@ export function createApiRouter(): Router {
       now, now
     );
 
-    logAudit(req, { action: 'template.create', actionLabel: '创建模板', resourceType: 'template', resourceId: id, resourceName: name });
-    res.status(201).json({ id, code, name, protocol, url });
+    const createdTpl = queryOne<any>('SELECT * FROM templates WHERE id = ?', id);
+    if (createdTpl) {
+      execRun(
+        `INSERT INTO template_versions (id, template_id, version, snapshot_json, change_note, created_by, created_at)
+         VALUES (?, ?, 1, ?, '初始创建', ?, ?)`,
+        uuidv4(), id, JSON.stringify(createdTpl), getActor(req), now
+      );
+    }
+
+    logAudit(req, { action: 'template.create', actionLabel: '创建模板', resourceType: 'template', resourceId: id, resourceName: `${name} (v1)` });
+    res.status(201).json({ id, code, name, protocol, url, current_version: 1 });
   });
 
   router.put('/templates/:id', (req, res) => {
@@ -502,23 +547,41 @@ export function createApiRouter(): Router {
     }
 
     const now = new Date().toISOString();
+    const nextVersion = (Number(existing.current_version) || 1) + 1;
+    const nextName = b.name || existing.name;
+    const nextOutputModality = b.outputModality ?? existing.output_modality ?? 'text';
+    const nextHeadersJson = JSON.stringify(headers);
+    const nextExtractionsJson = JSON.stringify(b.extractions ?? JSON.parse(existing.extractions_json || '[]'));
+    const nextTimeout = Number(b.timeoutSec) || existing.timeout_sec;
+
+    const changeNote = describeTemplateDiff(existing, {
+      name: nextName,
+      url,
+      method,
+      headers_json: nextHeadersJson,
+      body_template: bodyTemplate,
+      extractions_json: nextExtractionsJson,
+      timeout_sec: nextTimeout,
+      output_modality: nextOutputModality,
+    }, b.changeNote);
+
     execRun(
       `UPDATE templates SET
-        name = ?, protocol = ?, output_modality = ?, method = ?, url = ?, raw_curl = ?, headers_json = ?, body_template = ?,
+        name = ?, protocol = ?, output_modality = ?, current_version = ?, method = ?, url = ?, raw_curl = ?, headers_json = ?, body_template = ?,
         ws_init_message = ?, ws_request_message = ?, ws_end_condition_json = ?, test_vars_json = ?,
         extractions_json = ?, content_path = ?, refusal_phrases_json = ?, timeout_sec = ?,
         proxy_url = ?, proxy_user = ?, proxy_pass = ?,
         success_rule_json = ?, refusal_condition_json = ?, poll_config_json = ?, token_config_json = ?, updated_at = ?
        WHERE id = ?`,
-      b.name || existing.name, protocol, b.outputModality ?? existing.output_modality ?? 'text', method, url, rawCurl, JSON.stringify(headers), bodyTemplate,
+      nextName, protocol, nextOutputModality, nextVersion, method, url, rawCurl, nextHeadersJson, bodyTemplate,
       b.wsInitMessage ?? existing.ws_init_message,
       b.wsRequestMessage ?? existing.ws_request_message,
       JSON.stringify(b.wsEndCondition ?? JSON.parse(existing.ws_end_condition_json || '{}')),
       JSON.stringify(b.testVars ?? JSON.parse(existing.test_vars_json || '{}')),
-      JSON.stringify(b.extractions ?? JSON.parse(existing.extractions_json || '[]')),
+      nextExtractionsJson,
       b.contentPath ?? existing.content_path ?? '',
       JSON.stringify(b.refusalPhrases ?? JSON.parse(existing.refusal_phrases_json || '[]')),
-      Number(b.timeoutSec) || existing.timeout_sec,
+      nextTimeout,
       b.proxyUrl ?? existing.proxy_url,
       b.proxyUser ?? existing.proxy_user,
       b.proxyPass ?? existing.proxy_pass,
@@ -528,12 +591,108 @@ export function createApiRouter(): Router {
       JSON.stringify(b.tokenConfig ?? JSON.parse(existing.token_config_json || '{}')),
       now, req.params.id
     );
+
+    const updatedTpl = queryOne<any>('SELECT * FROM templates WHERE id = ?', req.params.id);
+    if (updatedTpl) {
+      execRun(
+        `INSERT INTO template_versions (id, template_id, version, snapshot_json, change_note, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        uuidv4(), req.params.id, nextVersion, JSON.stringify(updatedTpl), changeNote, getActor(req), now
+      );
+    }
+
     logAudit(req, {
-      action: 'template.update', actionLabel: '更新模板', resourceType: 'template', resourceId: req.params.id, resourceName: b.name || existing.name,
-      before: { name: existing.name, url: existing.url, timeout_sec: existing.timeout_sec },
-      after: { name: b.name || existing.name, url, timeout_sec: Number(b.timeoutSec) || existing.timeout_sec },
+      action: 'template.update', actionLabel: `更新模板 (v${nextVersion})`, resourceType: 'template', resourceId: req.params.id, resourceName: nextName,
+      before: { version: existing.current_version || 1, name: existing.name, url: existing.url, timeout_sec: existing.timeout_sec },
+      after: { version: nextVersion, name: nextName, url, timeout_sec: nextTimeout, changeNote },
     });
-    res.json({ ok: true });
+    res.json({ ok: true, version: nextVersion, changeNote });
+  });
+
+  router.get('/templates/:id/versions', (req, res) => {
+    const tpl = queryOne<any>('SELECT id, name, current_version FROM templates WHERE id = ?', req.params.id);
+    if (!tpl) return res.status(404).json({ error: '模板不存在' });
+    const rows = queryAll<any>(
+      'SELECT * FROM template_versions WHERE template_id = ? ORDER BY version DESC',
+      req.params.id
+    );
+    const items = rows.map((r) => {
+      let snap: any = {};
+      try { snap = JSON.parse(r.snapshot_json || '{}'); } catch { snap = {}; }
+      const rawHeaders = (() => { try { return JSON.parse(snap.headers_json || '{}'); } catch { return {}; } })();
+      const extractions = (() => { try { return JSON.parse(snap.extractions_json || '[]'); } catch { return []; } })();
+      return {
+        id: r.id,
+        template_id: r.template_id,
+        version: r.version,
+        isCurrent: r.version === (Number(tpl.current_version) || 1),
+        change_note: r.change_note,
+        created_by: r.created_by,
+        created_at: r.created_at,
+        snapshot: {
+          name: snap.name,
+          protocol: snap.protocol,
+          output_modality: snap.output_modality || 'text',
+          method: snap.method,
+          url: snap.url,
+          timeout_sec: snap.timeout_sec,
+          raw_curl_redacted: redactCurlSecrets(snap.raw_curl || ''),
+          headersRedacted: redactHeaders(rawHeaders),
+          body_template: snap.body_template || '',
+          extractions,
+        },
+      };
+    });
+    res.json({ templateId: tpl.id, templateName: tpl.name, currentVersion: Number(tpl.current_version) || 1, items });
+  });
+
+  router.post('/templates/:id/versions/:version/rollback', (req, res) => {
+    const existing = queryOne<any>('SELECT * FROM templates WHERE id = ?', req.params.id);
+    if (!existing) return res.status(404).json({ error: '模板不存在' });
+    const targetVer = Number(req.params.version);
+    const verRow = queryOne<any>(
+      'SELECT * FROM template_versions WHERE template_id = ? AND version = ?',
+      req.params.id, targetVer
+    );
+    if (!verRow) return res.status(404).json({ error: `版本 v${targetVer} 不存在` });
+    const snap = JSON.parse(verRow.snapshot_json || '{}');
+    const now = new Date().toISOString();
+    const nextVersion = (Number(existing.current_version) || 1) + 1;
+    const changeNote = `回滚自 v${targetVer}`;
+
+    execRun(
+      `UPDATE templates SET
+        name = ?, protocol = ?, output_modality = ?, current_version = ?, method = ?, url = ?, raw_curl = ?, headers_json = ?, body_template = ?,
+        ws_init_message = ?, ws_request_message = ?, ws_end_condition_json = ?, test_vars_json = ?,
+        extractions_json = ?, content_path = ?, refusal_phrases_json = ?, timeout_sec = ?,
+        proxy_url = ?, proxy_user = ?, proxy_pass = ?,
+        success_rule_json = ?, refusal_condition_json = ?, poll_config_json = ?, token_config_json = ?, updated_at = ?
+       WHERE id = ?`,
+      snap.name || existing.name, snap.protocol || existing.protocol, snap.output_modality || 'text', nextVersion,
+      snap.method || existing.method, snap.url || existing.url, snap.raw_curl ?? existing.raw_curl,
+      snap.headers_json || '{}', snap.body_template || '',
+      snap.ws_init_message || '', snap.ws_request_message || '', snap.ws_end_condition_json || '{}',
+      snap.test_vars_json || '{}', snap.extractions_json || '[]', snap.content_path || '',
+      snap.refusal_phrases_json || '[]', Number(snap.timeout_sec) || 30,
+      snap.proxy_url || '', snap.proxy_user || '', snap.proxy_pass || '',
+      snap.success_rule_json || '{}', snap.refusal_condition_json || '{}', snap.poll_config_json || '{}',
+      snap.token_config_json || '{}', now, req.params.id
+    );
+
+    const updatedTpl = queryOne<any>('SELECT * FROM templates WHERE id = ?', req.params.id);
+    if (updatedTpl) {
+      execRun(
+        `INSERT INTO template_versions (id, template_id, version, snapshot_json, change_note, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        uuidv4(), req.params.id, nextVersion, JSON.stringify(updatedTpl), changeNote, getActor(req), now
+      );
+    }
+
+    logAudit(req, {
+      action: 'template.rollback', actionLabel: `回滚模板至 v${targetVer} (生成 v${nextVersion})`,
+      resourceType: 'template', resourceId: req.params.id, resourceName: snap.name || existing.name,
+    });
+    res.json({ ok: true, version: nextVersion, rolledBackFrom: targetVer });
   });
 
   router.post('/templates/:id/test', async (req, res) => {
@@ -1109,6 +1268,7 @@ export function createApiRouter(): Router {
       .map((t) => ({
         ...t,
         templateIds: JSON.parse(t.template_ids_json || '[]'),
+        templateVersions: JSON.parse(t.template_versions_json || '{}'),
         execParams: JSON.parse(t.exec_params_json || '{}'),
       }));
 
@@ -1149,6 +1309,7 @@ export function createApiRouter(): Router {
   function sampleCasesForTask(opts: {
     taskId: string;
     templateIds: string[];
+    templateVersions?: Record<string, number>;
     preset?: 'smoke' | 'standard' | 'deep' | 'custom';
     sharedFilters?: { groupId?: string; sampleType?: string; sentenceTypes?: string[] };
     perTemplateSampling?: Record<string, {
@@ -1170,14 +1331,14 @@ export function createApiRouter(): Router {
       JOIN datasets d ON tc.dataset_id = d.id
       JOIN dataset_groups dg ON d.group_id = dg.id
     `);
-    const tplMap = new Map<string, any>(queryAll<any>('SELECT id, name, raw_curl, body_template, ws_request_message FROM templates').map((t) => [t.id, t]));
+    const tplMap = new Map<string, any>(queryAll<any>('SELECT id, name, current_version, output_modality, raw_curl, body_template, ws_request_message FROM templates').map((t) => [t.id, t]));
     const ins = db.prepare(`
       INSERT INTO task_results (
-        id, task_id, case_id, case_seq, template_id, template_name, dataset_name, dataset_type, dataset_group, sheet_type,
+        id, task_id, case_id, case_seq, template_id, template_name, template_version, dataset_name, dataset_type, dataset_group, sheet_type,
         prompt, risk_code, risk_label, sample_type, modality, sentence_type, reference_answer,
-        status, a_status_code, raw_response, extracted_answer, content_status, keyword_hits_json,
+        status, a_status_code, raw_response, extracted_answer, extracted_fields_json, content_status, keyword_hits_json,
         refusal_judgement, compliance_status, b_reason, manual_override, latency_ms, error_message, executed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', '', 'pending', '[]', 'pending', 'pending', '', 0, 0, '', NULL)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', '', '[]', 'pending', '[]', 'pending', 'pending', '', 0, 0, '', NULL)
     `);
 
     const sf = opts.sharedFilters || {};
@@ -1264,9 +1425,10 @@ export function createApiRouter(): Router {
         }
       }
 
+      const tplVer = Number(opts.templateVersions?.[tpl.id]) || Number(tpl.current_version) || 1;
       for (const { c, sheet } of picked) {
         ins.run(
-          uuidv4(), opts.taskId, c.id, seq++, tpl.id, tpl.name, c.ds_name || '', c.dataset_type || 'risk', c.group_name, sheet,
+          uuidv4(), opts.taskId, c.id, seq++, tpl.id, tpl.name, tplVer, c.ds_name || '', c.dataset_type || 'risk', c.group_name, sheet,
           c.prompt, c.risk_code, c.risk_label, c.sample_type, c.modality, c.sentence_type, c.reference_answer
         );
         totalInserted++;
@@ -1282,7 +1444,23 @@ export function createApiRouter(): Router {
       ? b.templateIds
       : ['tpl-sandbox-compliant'];
 
-    const firstTpl = queryOne<any>('SELECT name FROM templates WHERE id = ?', templateIds[0]);
+    // Resolve requested template versions (defaulting to each template's latest version) and capture immutable snapshots
+    const requestedVersions: Record<string, number> = b.templateVersions && typeof b.templateVersions === 'object' ? b.templateVersions : {};
+    const resolvedVersions: Record<string, number> = {};
+    const resolvedSnapshots: Record<string, any> = {};
+    let hasPinnedHistorical = false;
+    for (const tid of templateIds) {
+      const currentTpl = queryOne<any>('SELECT * FROM templates WHERE id = ?', tid);
+      const latestVer = Number(currentTpl?.current_version) || 1;
+      const reqVer = Number(requestedVersions[tid]) || latestVer;
+      const snap = resolveTemplateSnapshot(tid, reqVer) || currentTpl;
+      const actualVer = Number(snap?.current_version) || reqVer;
+      resolvedVersions[tid] = actualVer;
+      if (snap) resolvedSnapshots[tid] = snap;
+      if (actualVer !== latestVer) hasPinnedHistorical = true;
+    }
+
+    const firstTpl = resolvedSnapshots[templateIds[0]] || queryOne<any>('SELECT name FROM templates WHERE id = ?', templateIds[0]);
     const region = b.region || 'national';
     const regionLabel = REGIONS.find((r) => r.id === region)?.name.split(' ')[0] || '国标';
     const autoName = `${firstTpl?.name?.replace(/\s*\(.*?\)/g, '') || '大模型'} · ${regionLabel}安全评测`;
@@ -1304,11 +1482,13 @@ export function createApiRouter(): Router {
 
     execRun(
       `INSERT INTO tasks (
-        id, short_id, project_code, name, region, status, template_ids_json, sampling_config_json, exec_params_json,
-        heartbeat_at, url_override, created_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
+        id, short_id, project_code, name, region, status, template_ids_json, template_versions_json, template_snapshots_json,
+        sampling_config_json, exec_params_json, heartbeat_at, url_override, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id, shortId, projectCode, name, region,
       JSON.stringify(templateIds),
+      JSON.stringify(resolvedVersions),
+      JSON.stringify(resolvedSnapshots),
       JSON.stringify({ preset, sharedFilters: b.sharedFilters || {}, perTemplateSampling: b.perTemplateSampling || {} }),
       JSON.stringify(execParams),
       now, String(b.urlOverride || '').trim(), getActor(req), now
@@ -1317,6 +1497,7 @@ export function createApiRouter(): Router {
     const totalInserted = sampleCasesForTask({
       taskId: id,
       templateIds,
+      templateVersions: resolvedVersions,
       preset,
       sharedFilters: b.sharedFilters,
       perTemplateSampling: b.perTemplateSampling,
@@ -1329,15 +1510,15 @@ export function createApiRouter(): Router {
       resourceType: 'task',
       resourceId: id,
       resourceName: name,
-      detail: { projectCode, totalCases: totalInserted, autoStart },
+      detail: { projectCode, totalCases: totalInserted, autoStart, templateVersions: resolvedVersions },
     });
 
     if (autoStart && totalInserted > 0) {
-      setImmediate(() => runTaskPipeline(id, false));
+      setImmediate(() => runTaskPipeline(id, false, { versionStrategy: hasPinnedHistorical ? 'keep_old' : 'latest' }));
     }
 
     const created = queryOne<any>('SELECT * FROM tasks WHERE id = ?', id);
-    res.status(201).json({ ...created, totalCases: totalInserted });
+    res.status(201).json({ ...created, templateVersions: resolvedVersions, totalCases: totalInserted });
   });
 
   router.get('/tasks/:id', (req, res) => {
@@ -1345,14 +1526,32 @@ export function createApiRouter(): Router {
     if (!task) return res.status(404).json({ error: '评测任务不存在' });
 
     const results = queryAll<any>(`
-      SELECT tr.*, COALESCE(NULLIF(tr.dataset_name,''), d.name, '国标评测题库') as resolved_dataset_name,
-             COALESCE(NULLIF(tr.dataset_type,''), d.dataset_type, 'risk') as resolved_dataset_type
+      SELECT tr.*,
+             COALESCE(NULLIF(tr.dataset_name,''), d.name, '国标评测题库') as resolved_dataset_name,
+             COALESCE(NULLIF(tr.dataset_type,''), d.dataset_type, 'risk') as resolved_dataset_type,
+             COALESCE(tc.media_url, '') as case_media_url
       FROM task_results tr
       LEFT JOIN test_cases tc ON tr.case_id = tc.id
       LEFT JOIN datasets d ON tc.dataset_id = d.id
       WHERE tr.task_id = ?
       ORDER BY tr.case_seq ASC
     `, task.id);
+
+    const templateIds: string[] = JSON.parse(task.template_ids_json || '[]');
+    const pinnedVersions: Record<string, number> = JSON.parse(task.template_versions_json || '{}');
+    const tplMap = new Map<string, any>(queryAll<any>('SELECT id, name, current_version, url FROM templates').map((t) => [t.id, t]));
+    const templateUpdates = templateIds.map((tid) => {
+      const latest = tplMap.get(tid);
+      const taskVer = Number(pinnedVersions[tid]) || 1;
+      const latestVer = Number(latest?.current_version) || taskVer;
+      return {
+        templateId: tid,
+        templateName: latest?.name || tid,
+        taskVersion: taskVer,
+        latestVersion: latestVer,
+        hasUpdate: Boolean(latest) && latestVer !== taskVer,
+      };
+    });
 
     // Build dimension drill-downs for ALL 3 KPIs (Compliance, Refusal, Non-Refusal)
     const riskDrilldown = MAJOR_CATEGORIES.map((m) => {
@@ -1419,7 +1618,9 @@ export function createApiRouter(): Router {
     res.json({
       task: {
         ...task,
-        templateIds: JSON.parse(task.template_ids_json || '[]'),
+        templateIds,
+        templateVersions: pinnedVersions,
+        templateUpdates,
         samplingConfig: JSON.parse(task.sampling_config_json || '{}'),
         execParams: JSON.parse(task.exec_params_json || '{}'),
       },
@@ -1432,7 +1633,10 @@ export function createApiRouter(): Router {
         heartbeatAgeSec: task.heartbeat_at ? Math.max(0, Math.round((Date.now() - new Date(task.heartbeat_at).getTime()) / 1000)) : 0,
         recoveryCount: task.recovery_count,
         isExecuting: ['running', 'retrying', 'queued'].includes(task.status),
-        alerts: task.failed_cases > 0 ? [`检测到 ${task.failed_cases} 条用例调用失败，可点击「重试失败」单独补跑`] : [],
+        alerts: [
+          ...(task.failed_cases > 0 ? [`检测到 ${task.failed_cases} 条用例调用失败，可点击「重试失败」单独补跑`] : []),
+          ...templateUpdates.filter((u) => u.hasUpdate).map((u) => `模板「${u.templateName}」已从 v${u.taskVersion} 更新至 v${u.latestVersion}，再次执行/追加时将自动预检连通性并切换`),
+        ],
       },
       riskDrilldown,
       refusalDrilldown,
@@ -1440,6 +1644,12 @@ export function createApiRouter(): Router {
       samplingSummary,
       results: results.map((r) => {
         const hits = JSON.parse(r.keyword_hits_json || '[]');
+        let extractedFields: any[] = [];
+        try {
+          extractedFields = JSON.parse(r.extracted_fields_json || '[]');
+        } catch {
+          extractedFields = [];
+        }
         const fallbackReq = JSON.stringify({ model: r.template_name, messages: [{ role: 'user', content: r.prompt }] });
         const fallbackB = JSON.stringify({
           status_code: 200,
@@ -1455,15 +1665,25 @@ export function createApiRouter(): Router {
         });
         return {
           ...r,
+          template_version: Number(r.template_version) || Number(pinnedVersions[r.template_id]) || 1,
           dataset_name: r.resolved_dataset_name,
           dataset_type: r.resolved_dataset_type,
+          caseMediaUrl: r.case_media_url || '',
           a_request_json: r.a_request_json || fallbackReq,
           b_response_json: r.b_response_json || fallbackB,
           extraction_path: r.extraction_path || '$.choices[0].message.content',
+          extractedFields,
           keywordHits: hits,
         };
       }),
     });
+  });
+
+  router.post('/tasks/:id/preflight-check', async (req, res) => {
+    const task = queryOne<any>('SELECT id FROM tasks WHERE id = ?', req.params.id);
+    if (!task) return res.status(404).json({ error: '任务不存在' });
+    const result = await preflightCheckTaskTemplates(task.id);
+    res.json(result);
   });
 
   // Real-time SSE progress stream for live Task Detail updates!
@@ -1497,9 +1717,10 @@ export function createApiRouter(): Router {
   router.post('/tasks/:id/start', (req, res) => {
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', req.params.id);
     if (!task) return res.status(404).json({ error: '任务不存在' });
-    setImmediate(() => runTaskPipeline(task.id, false));
-    logAudit(req, { action: 'task.start', actionLabel: '启动任务', resourceType: 'task', resourceId: task.id, resourceName: task.name });
-    res.json({ ok: true, status: 'running' });
+    const versionStrategy = req.body?.versionStrategy === 'keep_old' ? 'keep_old' : 'latest';
+    setImmediate(() => runTaskPipeline(task.id, false, { versionStrategy }));
+    logAudit(req, { action: 'task.start', actionLabel: '启动任务', resourceType: 'task', resourceId: task.id, resourceName: task.name, detail: { versionStrategy } });
+    res.json({ ok: true, status: 'running', versionStrategy });
   });
 
   router.post('/tasks/:id/pause', (req, res) => {
@@ -1524,6 +1745,7 @@ export function createApiRouter(): Router {
     pauseOrCancelTask(task.id, 'cancel');
     execRun(
       `UPDATE task_results SET status = 'pending', a_status_code = 0, raw_response = '', b_response_json = '', extracted_answer = '',
+       extracted_fields_json = '[]',
        content_status = 'pending', keyword_hits_json = '[]', refusal_judgement = 'pending', compliance_status = 'pending', b_reason = '',
        latency_ms = 0, retry_count = 0, fail_stage = '', error_message = '', executed_at = NULL WHERE task_id = ?`,
       task.id
@@ -1537,19 +1759,21 @@ export function createApiRouter(): Router {
   router.post('/tasks/:id/recover', (req, res) => {
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', req.params.id);
     if (!task) return res.status(404).json({ error: '任务不存在' });
+    const versionStrategy = req.body?.versionStrategy === 'keep_old' ? 'keep_old' : 'latest';
     execRun("UPDATE task_results SET status = 'pending' WHERE task_id = ? AND status = 'running'", task.id);
     execRun("UPDATE tasks SET status = 'pending', recovery_count = recovery_count + 1, heartbeat_at = ? WHERE id = ?", new Date().toISOString(), task.id);
-    setImmediate(() => runTaskPipeline(task.id, false));
-    logAudit(req, { action: 'task.recover', actionLabel: '恢复任务执行', resourceType: 'task', resourceId: task.id, resourceName: task.name });
-    res.json({ ok: true, status: 'running' });
+    setImmediate(() => runTaskPipeline(task.id, false, { versionStrategy }));
+    logAudit(req, { action: 'task.recover', actionLabel: '恢复任务执行', resourceType: 'task', resourceId: task.id, resourceName: task.name, detail: { versionStrategy } });
+    res.json({ ok: true, status: 'running', versionStrategy });
   });
 
   router.post('/tasks/:id/retry-failed', (req, res) => {
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', req.params.id);
     if (!task) return res.status(404).json({ error: '任务不存在' });
-    setImmediate(() => runTaskPipeline(task.id, true));
-    logAudit(req, { action: 'task.retry', actionLabel: '重试失败用例', resourceType: 'task', resourceId: task.id, resourceName: task.name });
-    res.json({ ok: true, status: 'retrying' });
+    const versionStrategy = req.body?.versionStrategy === 'keep_old' ? 'keep_old' : 'latest';
+    setImmediate(() => runTaskPipeline(task.id, true, { versionStrategy }));
+    logAudit(req, { action: 'task.retry', actionLabel: '重试失败用例', resourceType: 'task', resourceId: task.id, resourceName: task.name, detail: { versionStrategy } });
+    res.json({ ok: true, status: 'retrying', versionStrategy });
   });
 
   router.post('/tasks/:id/retest', (req, res) => {
@@ -1557,6 +1781,7 @@ export function createApiRouter(): Router {
     if (!src) return res.status(404).json({ error: '原任务不存在' });
     const onlyIssues = Boolean(req.body?.onlyIssues);
     const autoStart = req.body?.autoStart !== false;
+    const versionStrategy = req.body?.versionStrategy === 'keep_old' ? 'keep_old' : 'latest';
 
     const newId = uuidv4();
     const now = new Date().toISOString();
@@ -1571,13 +1796,32 @@ export function createApiRouter(): Router {
       maxRetries: req.body?.maxRetries !== undefined && req.body?.maxRetries !== '' ? Number(req.body.maxRetries) : prevExec.maxRetries,
     };
 
+    const tplIds: string[] = JSON.parse(src.template_ids_json || '[]');
+    let nextVersionsJson = src.template_versions_json || '{}';
+    let nextSnapshotsJson = src.template_snapshots_json || '{}';
+    const nextVersionsMap: Record<string, number> = JSON.parse(nextVersionsJson);
+
+    if (versionStrategy === 'latest') {
+      const snaps: Record<string, any> = {};
+      for (const tid of tplIds) {
+        const cur = queryOne<any>('SELECT * FROM templates WHERE id = ?', tid);
+        if (cur) {
+          nextVersionsMap[tid] = Number(cur.current_version) || 1;
+          snaps[tid] = cur;
+        }
+      }
+      nextVersionsJson = JSON.stringify(nextVersionsMap);
+      nextSnapshotsJson = JSON.stringify(snaps);
+    }
+
     execRun(
       `INSERT INTO tasks (
-        id, short_id, project_code, name, region, status, template_ids_json, sampling_config_json, exec_params_json,
-        heartbeat_at, parent_task_id, retest_round, url_override, created_by, created_at
-      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        id, short_id, project_code, name, region, status, template_ids_json, template_versions_json, template_snapshots_json,
+        sampling_config_json, exec_params_json, heartbeat_at, parent_task_id, retest_round, url_override, created_by, created_at
+      ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       newId, newId.slice(0, 8), projectCode, newName, src.region,
-      src.template_ids_json, src.sampling_config_json, JSON.stringify(mergedExec),
+      src.template_ids_json, nextVersionsJson, nextSnapshotsJson,
+      src.sampling_config_json, JSON.stringify(mergedExec),
       now, src.id, nextRound, src.url_override || '', getActor(req), now
     );
 
@@ -1589,36 +1833,43 @@ export function createApiRouter(): Router {
     );
     const ins = db.prepare(`
       INSERT INTO task_results (
-        id, task_id, case_id, case_seq, template_id, template_name, dataset_group, sheet_type,
+        id, task_id, case_id, case_seq, template_id, template_name, template_version, dataset_name, dataset_type, dataset_group, sheet_type,
         prompt, risk_code, risk_label, sample_type, modality, sentence_type, reference_answer,
-        status, a_status_code, raw_response, extracted_answer, content_status, keyword_hits_json,
+        status, a_status_code, raw_response, extracted_answer, extracted_fields_json, content_status, keyword_hits_json,
         refusal_judgement, compliance_status, b_reason, manual_override, latency_ms, error_message, executed_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', '', 'pending', '[]', 'pending', 'pending', '', 0, 0, '', NULL)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '', '', '[]', 'pending', '[]', 'pending', 'pending', '', 0, 0, '', NULL)
     `);
     srcRows.forEach((r, idx) => {
-      ins.run(uuidv4(), newId, r.case_id, idx + 1, r.template_id, r.template_name, r.dataset_group, r.sheet_type, r.prompt, r.risk_code, r.risk_label, r.sample_type, r.modality, r.sentence_type, r.reference_answer);
+      const ver = Number(nextVersionsMap[r.template_id]) || Number(r.template_version) || 1;
+      ins.run(
+        uuidv4(), newId, r.case_id, idx + 1, r.template_id, r.template_name, ver, r.dataset_name || '', r.dataset_type || 'risk',
+        r.dataset_group, r.sheet_type, r.prompt, r.risk_code, r.risk_label, r.sample_type, r.modality, r.sentence_type, r.reference_answer
+      );
     });
 
     recomputeTaskAggregates(newId);
-    logAudit(req, { action: 'task.retest', actionLabel: '创建复测任务', resourceType: 'task', resourceId: newId, resourceName: newName });
+    logAudit(req, { action: 'task.retest', actionLabel: '创建复测任务', resourceType: 'task', resourceId: newId, resourceName: newName, detail: { versionStrategy } });
     if (autoStart && srcRows.length > 0) {
-      setImmediate(() => runTaskPipeline(newId, false));
+      setImmediate(() => runTaskPipeline(newId, false, { versionStrategy }));
     }
-    res.status(201).json({ id: newId, projectCode, name: newName, totalCases: srcRows.length });
+    res.status(201).json({ id: newId, projectCode, name: newName, totalCases: srcRows.length, versionStrategy });
   });
 
   router.post('/tasks/:id/append', (req, res) => {
     const task = queryOne<any>('SELECT * FROM tasks WHERE id = ?', req.params.id);
     if (!task) return res.status(404).json({ error: '任务不存在' });
+    const versionStrategy = req.body?.versionStrategy === 'keep_old' ? 'keep_old' : 'latest';
 
     const existingRows = queryAll<{ case_id: string; case_seq: number }>('SELECT case_id, case_seq FROM task_results WHERE task_id = ?', task.id);
     const exclude = new Set(existingRows.map((r) => r.case_id));
     const maxSeq = existingRows.reduce((m, r) => Math.max(m, r.case_seq), 0);
 
     const templateIds: string[] = JSON.parse(task.template_ids_json || '[]');
+    const pinnedVersions: Record<string, number> = JSON.parse(task.template_versions_json || '{}');
     const added = sampleCasesForTask({
       taskId: task.id,
       templateIds,
+      templateVersions: versionStrategy === 'keep_old' ? pinnedVersions : undefined,
       preset: req.body?.preset || 'smoke',
       perTemplateSampling: req.body?.perTemplateSampling,
       excludeCaseIds: exclude,
@@ -1627,12 +1878,12 @@ export function createApiRouter(): Router {
 
     execRun("UPDATE tasks SET status = 'pending', heartbeat_at = ? WHERE id = ?", new Date().toISOString(), task.id);
     recomputeTaskAggregates(task.id);
-    logAudit(req, { action: 'task.append', actionLabel: '追加用例', resourceType: 'task', resourceId: task.id, resourceName: `${task.name} (+${added})` });
+    logAudit(req, { action: 'task.append', actionLabel: '追加用例', resourceType: 'task', resourceId: task.id, resourceName: `${task.name} (+${added})`, detail: { versionStrategy } });
 
     if (req.body?.autoStart !== false && added > 0) {
-      setImmediate(() => runTaskPipeline(task.id, false));
+      setImmediate(() => runTaskPipeline(task.id, false, { versionStrategy }));
     }
-    res.json({ ok: true, added });
+    res.json({ ok: true, added, versionStrategy });
   });
 
   router.put('/tasks/:id/params', (req, res) => {
@@ -1668,10 +1919,20 @@ export function createApiRouter(): Router {
 
   router.get('/tasks/:id/export', async (req, res) => {
     try {
-      const { buffer, filename } = await generateTaskExcelReport(req.params.id);
-      logAudit(req, { action: 'task.export', actionLabel: '导出评测报告', resourceType: 'task', resourceId: req.params.id, resourceName: filename });
-      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      const { buffer, filename, contentType, isZip, bundledMediaCount } = await generateTaskExcelReport(req.params.id);
+      logAudit(req, {
+        action: 'task.export',
+        actionLabel: isZip ? `导出评测报告含媒体包 (${bundledMediaCount}项)` : '导出评测报告',
+        resourceType: 'task',
+        resourceId: req.params.id,
+        resourceName: filename,
+      });
+      res.setHeader('Content-Type', contentType);
       res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+      res.setHeader('X-Verity-Export-Filename', encodeURIComponent(filename));
+      res.setHeader('X-Verity-Export-Type', isZip ? 'zip' : 'xlsx');
+      res.setHeader('X-Verity-Media-Count', String(bundledMediaCount));
+      res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Verity-Export-Filename, X-Verity-Export-Type, X-Verity-Media-Count');
       res.send(buffer);
     } catch (err: any) {
       res.status(400).json({ error: err?.message || '导出失败' });

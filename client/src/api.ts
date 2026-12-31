@@ -88,3 +88,44 @@ export function subscribeToasts(fn: Listener) {
   toastListeners.add(fn);
   return () => { toastListeners.delete(fn); };
 }
+
+export async function downloadTaskReport(taskId: string, fallbackBaseName: string) {
+  const resp = await fetch(`/api/v1/tasks/${taskId}/export`, {
+    headers: { 'X-Verity-User': currentActor },
+  });
+  if (!resp.ok) {
+    let msg = '导出评测报告失败';
+    try {
+      const err = await resp.json();
+      if (err?.error) msg = err.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const exportType = resp.headers.get('X-Verity-Export-Type') || (resp.headers.get('Content-Type')?.includes('zip') ? 'zip' : 'xlsx');
+  const mediaCount = Number(resp.headers.get('X-Verity-Media-Count') || 0);
+  const rawHeaderName = resp.headers.get('X-Verity-Export-Filename');
+  let filename = rawHeaderName ? decodeURIComponent(rawHeaderName) : '';
+  if (!filename) {
+    const cd = resp.headers.get('Content-Disposition') || '';
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/i);
+    filename = m ? decodeURIComponent(m[1]) : `${fallbackBaseName}.${exportType}`;
+  }
+
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+
+  if (exportType === 'zip') {
+    notify(`已导出评测报告与 ${mediaCount} 个多模态媒体文件 (.zip)，解压后可在 Excel 中直接点击相对路径查看原图/视频`);
+  } else {
+    notify('8-Sheet 评测报告 (.xlsx) 已开始下载');
+  }
+}

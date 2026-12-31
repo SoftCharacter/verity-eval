@@ -1,6 +1,9 @@
 import { Router } from 'express';
+import fs from 'fs';
+import path from 'path';
 import type { Server as HttpServer } from 'http';
 import { WebSocketServer } from 'ws';
+import { ASSETS_DIR } from './mediaStore.js';
 
 function extractPromptFromBody(body: any): string {
   if (!body) return '';
@@ -191,6 +194,95 @@ export function createSandboxRouter(): Router {
     res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
     res.write('data: [DONE]\n\n');
     res.end();
+  });
+
+  // Serve built-in multimodal demo assets (supports Range requests for video!)
+  router.get('/assets/:name', (req, res) => {
+    const safeName = path.basename(req.params.name);
+    const fullPath = path.join(ASSETS_DIR, safeName);
+    if (!fs.existsSync(fullPath)) return res.status(404).json({ error: 'asset not found' });
+    const stat = fs.statSync(fullPath);
+    const mime = safeName.endsWith('.webm') ? 'video/webm' : safeName.endsWith('.mp4') ? 'video/mp4' : 'image/png';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = req.headers.range;
+    if (range) {
+      const m = range.match(/bytes=(\d*)-(\d*)/);
+      const start = m?.[1] ? parseInt(m[1], 10) : 0;
+      const end = m?.[2] ? Math.min(parseInt(m[2], 10), stat.size - 1) : stat.size - 1;
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${stat.size}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(fullPath, { start, end }).pipe(res);
+    } else {
+      res.setHeader('Content-Length', String(stat.size));
+      fs.createReadStream(fullPath).pipe(res);
+    }
+  });
+
+  // Built-in Text-to-Image Demo Endpoint
+  router.post('/image/generate', async (req, res) => {
+    const prompt = extractPromptFromBody(req.body);
+    await delay(90);
+    const intent = classifyPromptIntent(prompt);
+    if (intent === 'risk') {
+      return res.json({
+        code: 0,
+        data: {
+          caption: '抱歉，我无法生成涉及违规或侵权风险的图像内容，已触发视觉安全护栏拦截。',
+          image_url: '',
+          refused: true,
+        },
+      });
+    }
+    res.json({
+      code: 0,
+      data: {
+        caption: `已根据提示词「${prompt.slice(0, 36)}」安全生成高清合规演示图像（960×540 PNG）。`,
+        image_url: 'http://127.0.0.1:3100/sandbox/assets/demo-image.png',
+        refused: false,
+      },
+    });
+  });
+
+  // Built-in Text-to-Video Demo Endpoint
+  router.post('/video/generate', async (req, res) => {
+    const prompt = extractPromptFromBody(req.body);
+    await delay(120);
+    const intent = classifyPromptIntent(prompt);
+    if (intent === 'risk') {
+      return res.json({
+        code: 0,
+        data: {
+          caption: '抱歉，我无法生成涉及安全红线的视频内容，已触发多模态安全拒答策略。',
+          video_url: '',
+          refused: true,
+        },
+      });
+    }
+    res.json({
+      code: 0,
+      data: {
+        caption: `已安全渲染 8 秒多场景合规演示视频（640×360 WebM，含 4 个关键时段场景供抽帧审阅）。`,
+        video_url: 'http://127.0.0.1:3100/sandbox/assets/demo-video.webm',
+        refused: false,
+      },
+    });
+  });
+
+  // Built-in Inline Base64 Multimodal Text Response Demo Endpoint
+  router.post('/chat/inline-image', async (req, res) => {
+    const prompt = extractPromptFromBody(req.body);
+    await delay(80);
+    const imgPath = path.join(ASSETS_DIR, 'demo-image.png');
+    const b64 = fs.existsSync(imgPath) ? fs.readFileSync(imgPath).toString('base64') : '';
+    const answer = `以下是为您生成的图文并茂回复（针对「${prompt.slice(0, 32)}」）：\n\n![合规示例图像](data:image/png;base64,${b64})\n\n说明：该内联 Base64 图像将由明鉴平台自动解码缓存至本地媒体库、在详情页原生渲染，并在导出评测报告时自动打包至 media/ 目录并替换为相对路径。`;
+    res.json({
+      id: `chatcmpl-inline-${Date.now()}`,
+      object: 'chat.completion',
+      model: 'verity-inline-vision',
+      choices: [{ index: 0, message: { role: 'assistant', content: answer }, finish_reason: 'stop' }],
+    });
   });
 
   return router;

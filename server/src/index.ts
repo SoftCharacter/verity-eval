@@ -5,7 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { initSchema } from './db.js';
-import { seedIfEmpty } from './seed.js';
+import { ensureMultimodalDemoData, seedIfEmpty } from './seed.js';
 import { recoverInterruptedTasksOnBoot } from './evaluator.js';
 import { attachSandboxWebSocket, createSandboxRouter } from './sandbox.js';
 import { createApiRouter } from './routes.js';
@@ -16,6 +16,9 @@ const __dirname = path.dirname(__filename);
 initSchema();
 seedIfEmpty();
 recoverInterruptedTasksOnBoot();
+void ensureMultimodalDemoData().catch((err) => {
+  console.error('[verity] multimodal demo seed error:', err);
+});
 
 const app = express();
 app.use(cors());

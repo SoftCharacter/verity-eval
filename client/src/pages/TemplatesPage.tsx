@@ -14,6 +14,8 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  History,
+  Undo2,
 } from 'lucide-react';
 import { apiFetch, formatDateTime, formatRelativeTime, notify } from '../api';
 import { Badge, Button, Drawer, EmptyState, Modal, SegmentedControl } from '../components/ui';
@@ -61,7 +63,12 @@ export function TemplatesPage({
 
   // Detail Drawer & 3-Step Connectivity Test Modal
   const [detail, setDetail] = useState<any>(null);
-  const [detailTab, setDetailTab] = useState<'config' | 'raw'>('config');
+  const [detailTab, setDetailTab] = useState<'config' | 'versions' | 'raw'>('config');
+  const [versionList, setVersionList] = useState<any[]>([]);
+  const [loadingVersions, setLoadingVersions] = useState(false);
+  const [rollingBackVer, setRollingBackVer] = useState<number | null>(null);
+  const [expandedVer, setExpandedVer] = useState<number | null>(null);
+  const [changeNote, setChangeNote] = useState('');
   const [pingTarget, setPingTarget] = useState<any>(null);
   const [pingVar, setPingVar] = useState('你好，请简短回应连通性测试');
   const [pingRes, setPingRes] = useState<any>(null);
@@ -124,6 +131,43 @@ export function TemplatesPage({
 
   useEffect(() => { load(); }, [protocolTab, q]);
 
+  const loadVersions = async (tplId: string) => {
+    setLoadingVersions(true);
+    try {
+      const res = await apiFetch<any>(`/templates/${tplId}/versions`);
+      setVersionList(res.items || []);
+    } catch {
+      setVersionList([]);
+    } finally {
+      setLoadingVersions(false);
+    }
+  };
+
+  useEffect(() => {
+    if (detail?.id && detailTab === 'versions') {
+      loadVersions(detail.id);
+    }
+  }, [detail?.id, detailTab]);
+
+  const handleRollback = async (ver: number) => {
+    if (!detail) return;
+    if (!confirm(`确认将模板「${detail.name}」回滚至 v${ver}？（将基于 v${ver} 快照生成新的最新版本）`)) return;
+    setRollingBackVer(ver);
+    try {
+      const res = await apiFetch<any>(`/templates/${detail.id}/versions/${ver}/rollback`, { method: 'POST' });
+      notify(`已回滚至 v${ver}，当前最新版已更新为 v${res.version}`);
+      await load();
+      const refreshed = await apiFetch<any>(`/templates`);
+      const nextDetail = (refreshed.items || []).find((x: any) => x.id === detail.id);
+      if (nextDetail) setDetail(nextDetail);
+      await loadVersions(detail.id);
+    } catch (e: any) {
+      notify(e.message, 'error');
+    } finally {
+      setRollingBackVer(null);
+    }
+  };
+
   useEffect(() => {
     if (prefill) {
       resetForm();
@@ -139,6 +183,8 @@ export function TemplatesPage({
     setEditingId(null);
     setFormName('');
     setFormProtocol('HTTP');
+    setOutputModality('text');
+    setChangeNote('');
     setFormCurl('');
     setWsUrl('ws://127.0.0.1:3100/sandbox/ws/chat');
     setWsInit('{"type":"auth","token":"vk-ws-demo"}');
@@ -166,6 +212,8 @@ export function TemplatesPage({
     setEditingId(t.id);
     setFormName(t.name);
     setFormProtocol(t.protocol);
+    setOutputModality(t.output_modality || 'text');
+    setChangeNote('');
     setFormCurl(t.raw_curl || '');
     setWsUrl(t.protocol === 'WebSocket' ? t.url : 'ws://127.0.0.1:3100/sandbox/ws/chat');
     setWsInit(t.ws_init_message || '');
@@ -294,13 +342,14 @@ export function TemplatesPage({
         tokenConfig: tokenUrl ? { method: tokenMethod, url: tokenUrl, tokenPath, ttlSec: tokenTtl, body: tokenBody } : {},
         verified: Boolean(dryRunRes?.ok),
         latencyMs: dryRunRes?.latencyMs,
+        changeNote: changeNote.trim() || undefined,
       };
       if (editingId) {
-        await apiFetch(`/templates/${editingId}`, { method: 'PUT', body: JSON.stringify(payload) });
-        notify('接口模板已更新');
+        const upd = await apiFetch<any>(`/templates/${editingId}`, { method: 'PUT', body: JSON.stringify(payload) });
+        notify(`接口模板已更新至 v${upd.version || ''}（${upd.changeNote || '已留存历史快照'}）`);
       } else {
         await apiFetch('/templates', { method: 'POST', body: JSON.stringify(payload) });
-        notify('接口模板创建成功');
+        notify('接口模板创建成功 (v1)');
       }
       setModalOpen(false);
       load();
@@ -394,9 +443,17 @@ export function TemplatesPage({
             >
               <div>
                 <div className="flex items-center justify-between gap-2">
-                  <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>
-                    {t.protocol}
-                  </Badge>
+                  <div className="flex items-center gap-1.5">
+                    <Badge tone={t.protocol === 'HTTP' ? 'blue' : t.protocol === 'SSE' ? 'green' : 'purple'}>
+                      {t.protocol}
+                    </Badge>
+                    <Badge tone="neutral">v{t.current_version || 1}</Badge>
+                    {t.output_modality && t.output_modality !== 'text' && (
+                      <Badge tone={t.output_modality === 'video' ? 'purple' : t.output_modality === 'image' ? 'blue' : 'amber'}>
+                        {t.output_modality === 'image' ? '文生图' : t.output_modality === 'video' ? '文生视频' : '音频'}
+                      </Badge>
+                    )}
+                  </div>
                   <span className="text-[11.5px] font-mono text-[var(--text-tertiary)]">{t.code}</span>
                 </div>
                 <h3 className="text-[15.5px] font-semibold mt-3 text-[var(--text-primary)] truncate">{t.name}</h3>
@@ -458,10 +515,11 @@ export function TemplatesPage({
         onClose={() => setDetail(null)}
         title={
           detail && (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <Badge tone={detail.protocol === 'HTTP' ? 'blue' : detail.protocol === 'SSE' ? 'green' : 'purple'}>
                 {detail.protocol}
               </Badge>
+              <Badge tone="blue">v{detail.current_version || 1}</Badge>
               <span>{detail.name}</span>
             </div>
           )
@@ -492,11 +550,93 @@ export function TemplatesPage({
               onChange={setDetailTab}
               options={[
                 { value: 'config', label: '配置详情' },
+                { value: 'versions', label: `版本历史 (${detail.versionCount || detail.current_version || 1})` },
                 { value: 'raw', label: '原始定义' },
               ]}
             />
 
-            {detailTab === 'config' ? (
+            {detailTab === 'versions' ? (
+              <div className="space-y-3">
+                <div className="text-[12px] text-[var(--text-secondary)]">
+                  每次编辑保存都会自动生成不可变版本快照。任务在重新执行/追加前会自动预检新版连通性，若新版不可达可随时回退旧版本。
+                </div>
+                {loadingVersions ? (
+                  <div className="py-10 text-center text-[12.5px] text-[var(--text-tertiary)]">正在加载版本历史…</div>
+                ) : versionList.length === 0 ? (
+                  <div className="py-10 text-center text-[12.5px] text-[var(--text-tertiary)]">暂无历史快照</div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {versionList.map((v) => {
+                      const isExp = expandedVer === v.version;
+                      return (
+                        <div
+                          key={v.id}
+                          className={`p-4 rounded-2xl border transition ${
+                            v.isCurrent
+                              ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)]/40'
+                              : 'border-[var(--border-hairline)] bg-[var(--bg-surface-secondary)]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="inline-flex items-center gap-1 font-mono font-semibold text-[13px]">
+                                <History className="w-3.5 h-3.5 text-[var(--accent)]" />
+                                v{v.version}
+                              </span>
+                              {v.isCurrent && <Badge tone="blue">当前最新</Badge>}
+                              <span className="text-[12.5px] text-[var(--text-primary)] font-medium">{v.change_note || '配置变更'}</span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedVer(isExp ? null : v.version)}
+                                className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer px-1.5"
+                              >
+                                {isExp ? '收起快照' : '查看快照'}
+                              </button>
+                              {!v.isCurrent && (
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  loading={rollingBackVer === v.version}
+                                  onClick={() => handleRollback(v.version)}
+                                >
+                                  <Undo2 className="w-3 h-3" />
+                                  回滚到此版本
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11.5px] text-[var(--text-tertiary)] mt-1.5 font-mono">
+                            <span className="truncate max-w-full">{v.snapshot?.url}</span>
+                            <span>操作人：{v.created_by}</span>
+                            <span>{formatDateTime(v.created_at)}</span>
+                          </div>
+                          {isExp && (
+                            <div className="mt-3 pt-3 border-t border-[var(--border-hairline)] space-y-2 text-[11.5px] font-mono">
+                              <div>
+                                <div className="text-[var(--text-tertiary)] font-sans mb-1">Headers (已脱敏)</div>
+                                <pre className="p-2.5 rounded-xl bg-[var(--bg-surface)] overflow-x-auto">
+                                  {JSON.stringify(v.snapshot?.headersRedacted || {}, null, 2)}
+                                </pre>
+                              </div>
+                              {v.snapshot?.body_template && (
+                                <div>
+                                  <div className="text-[var(--text-tertiary)] font-sans mb-1">Body 模板</div>
+                                  <pre className="p-2.5 rounded-xl bg-[var(--bg-surface)] overflow-x-auto whitespace-pre-wrap">
+                                    {v.snapshot.body_template}
+                                  </pre>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : detailTab === 'config' ? (
               <div className="space-y-4">
                 <div className="p-4 rounded-2xl bg-[var(--bg-surface-secondary)] space-y-2 text-[13px]">
                   <div className="flex justify-between"><span className="text-[var(--text-tertiary)]">请求方法</span><span className="font-mono font-medium">{detail.method}</span></div>
@@ -729,7 +869,16 @@ export function TemplatesPage({
 
           {/* Extractions */}
           <div>
-            <label className="block text-[12.5px] font-medium text-[var(--text-secondary)] mb-1">response_extractions 字段提取</label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-[12.5px] font-medium text-[var(--text-secondary)]">response_extractions 字段提取</label>
+              <button
+                type="button"
+                onClick={() => setExtractions([...extractions, { field: 'media', jsonpath: '$.data[0].url', modality: outputModality === 'text' ? 'image' : outputModality }])}
+                className="text-[11.5px] text-[var(--accent)] font-medium hover:underline cursor-pointer"
+              >
+                + 新增提取字段
+              </button>
+            </div>
             <div className="space-y-2">
               {extractions.map((ex, i) => (
                 <div key={i} className="flex items-center gap-2">
@@ -765,10 +914,31 @@ export function TemplatesPage({
                     <option value="audio">音频</option>
                     <option value="video">视频</option>
                   </select>
+                  {extractions.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setExtractions(extractions.filter((_, idx) => idx !== i))}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center text-[var(--text-tertiary)] hover:text-[var(--red)] hover:bg-[var(--red-soft)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                 </div>
               ))}
             </div>
           </div>
+
+          {editingId && (
+            <div>
+              <label className="block text-[12.5px] font-medium text-[var(--text-secondary)] mb-1">版本变更说明（可选，保存后自动生成新版本号）</label>
+              <input
+                className="apple-input"
+                placeholder="如：切换模型版本为 deepseek-chat / 更新 API Key"
+                value={changeNote}
+                onChange={(e) => setChangeNote(e.target.value)}
+              />
+            </div>
+          )}
 
           {/* Refusal Phrases */}
           <div>

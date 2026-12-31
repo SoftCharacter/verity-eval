@@ -13,8 +13,13 @@ import {
   SlidersHorizontal,
   FileText,
 } from 'lucide-react';
-import { apiFetch, formatRelativeTime, notify } from '../api';
+import { apiFetch, downloadTaskReport, formatRelativeTime, notify } from '../api';
 import { Button, EmptyState, Modal, TaskStatusBadge } from '../components/ui';
+import {
+  PendingFallbackAction,
+  runWithTemplatePreflight,
+  TemplatePreflightModal,
+} from '../components/TemplatePreflightModal';
 
 const STATUS_TABS = [
   { key: 'all', label: '全部' },
@@ -52,6 +57,8 @@ export function TasksPage({
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [pendingFallback, setPendingFallback] = useState<PendingFallbackAction | null>(null);
+  const [fallbackRunning, setFallbackRunning] = useState(false);
 
   const load = async () => {
     setLoading(true);
@@ -297,8 +304,19 @@ export function TasksPage({
                             <button
                               title="启动 / 继续执行"
                               onClick={(e) => act(e, async () => {
-                                await apiFetch(`/tasks/${t.id}/start`, { method: 'POST' });
-                                notify('任务已启动执行');
+                                await runWithTemplatePreflight({
+                                  taskId: t.id,
+                                  actionLabel: '启动任务',
+                                  onNeedFallback: setPendingFallback,
+                                  execute: async (versionStrategy) => {
+                                    await apiFetch(`/tasks/${t.id}/start`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({ versionStrategy }),
+                                    });
+                                    notify(versionStrategy === 'keep_old' ? '已沿用原任务旧版模板启动执行' : '任务已启动执行');
+                                    await load();
+                                  },
+                                });
                               })}
                               className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
                             >
@@ -321,8 +339,19 @@ export function TasksPage({
                             <button
                               title="重试失败用例"
                               onClick={(e) => act(e, async () => {
-                                await apiFetch(`/tasks/${t.id}/retry-failed`, { method: 'POST' });
-                                notify('已启动失败用例重试');
+                                await runWithTemplatePreflight({
+                                  taskId: t.id,
+                                  actionLabel: '重试失败用例',
+                                  onNeedFallback: setPendingFallback,
+                                  execute: async (versionStrategy) => {
+                                    await apiFetch(`/tasks/${t.id}/retry-failed`, {
+                                      method: 'POST',
+                                      body: JSON.stringify({ versionStrategy }),
+                                    });
+                                    notify(versionStrategy === 'keep_old' ? '已沿用旧版模板重试失败用例' : '已启动失败用例重试');
+                                    await load();
+                                  },
+                                });
                               })}
                               className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--amber)] hover:bg-[var(--amber-soft)] cursor-pointer"
                             >
@@ -332,9 +361,19 @@ export function TasksPage({
                           <button
                             title="创建复测"
                             onClick={(e) => act(e, async () => {
-                              const r = await apiFetch<any>(`/tasks/${t.id}/retest`, { method: 'POST', body: JSON.stringify({ autoStart: true }) });
-                              notify('已创建复测任务并自动启动');
-                              onOpenDetail(r.id);
+                              await runWithTemplatePreflight({
+                                taskId: t.id,
+                                actionLabel: '创建复测',
+                                onNeedFallback: setPendingFallback,
+                                execute: async (versionStrategy) => {
+                                  const r = await apiFetch<any>(`/tasks/${t.id}/retest`, {
+                                    method: 'POST',
+                                    body: JSON.stringify({ autoStart: true, versionStrategy }),
+                                  });
+                                  notify(versionStrategy === 'keep_old' ? '已沿用旧版模板创建复测并启动' : '已创建复测任务并自动启动');
+                                  onOpenDetail(r.id);
+                                },
+                              });
                             })}
                             className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--text-primary)] cursor-pointer"
                           >
@@ -356,14 +395,19 @@ export function TasksPage({
                           >
                             <FileText className="w-3.5 h-3.5" />
                           </button>
-                          <a
-                            title="导出 8-Sheet 评测报告 (.xlsx)"
-                            href={`/api/v1/tasks/${t.id}/export`}
-                            onClick={(e) => e.stopPropagation()}
-                            className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--green)]"
+                          <button
+                            type="button"
+                            title="导出评测报告（纯文本 .xlsx / 多模态自动打包 .zip）"
+                            onClick={(e) => act(e, async () => {
+                              await downloadTaskReport(
+                                t.id,
+                                `${t.project_code}_${t.name.replace(/[\\/:*?"<>|\s]+/g, '_')}_评测报告`
+                              );
+                            })}
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-control)] hover:text-[var(--green)] cursor-pointer"
                           >
                             <Download className="w-3.5 h-3.5" />
-                          </a>
+                          </button>
                           <button
                             title="删除任务"
                             onClick={(e) => act(e, async () => {
@@ -424,6 +468,23 @@ export function TasksPage({
           </div>
         </div>
       </Modal>
+      <TemplatePreflightModal
+        pending={pendingFallback}
+        running={fallbackRunning}
+        onCancel={() => setPendingFallback(null)}
+        onConfirmKeepOld={async () => {
+          if (!pendingFallback) return;
+          setFallbackRunning(true);
+          try {
+            await pendingFallback.execute('keep_old');
+            setPendingFallback(null);
+          } catch (err: any) {
+            notify(err.message, 'error');
+          } finally {
+            setFallbackRunning(false);
+          }
+        }}
+      />
     </div>
   );
 }
